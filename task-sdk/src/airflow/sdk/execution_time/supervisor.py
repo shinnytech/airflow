@@ -26,6 +26,7 @@ import io
 import logging
 import math
 import os
+from pathlib import Path
 import pkgutil
 import selectors
 import signal
@@ -59,6 +60,7 @@ import attrs
 import httpx2
 import msgspec
 import psutil
+from shinny_filelock import flocked
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
@@ -939,7 +941,9 @@ class WatchedSubprocess:
         # Open the socketpair before starting the child, so that it is open when we do.
         child_logs, read_logs = socketpair()
 
-        if use_exec:
+        # we need to change executable to dag specific venv interpreter
+        # we only run airflow on linux servers
+        if use_exec or "dag_file_rel_path" in constructor_kwargs:
             # file_actions run as part of the spawn itself -- no forked child to run
             # imperative dup2 code in. All four source FDs here are guaranteed >= 3
             # (0/1/2 are already open in every launch path), so no dup2 target below
@@ -956,9 +960,20 @@ class WatchedSubprocess:
                 # bare-fork path below.
                 spawn_kwargs["setpgroup"] = 0
             child_env = dict(os.environ, _AIRFLOW_CHILD_TARGET=f"{target.__module__}:{target.__qualname__}")
+
+            executable = sys.executable
+            if "dag_file_rel_path" in constructor_kwargs:
+                # for every dag file subprocess, we try using its own venv
+                venv_path =  os.path.join(
+                    os.environ["CDK_AIRFLOW_VENV_BASE_DIR"],
+                    Path(constructor_kwargs["dag_file_rel_path"]).name.rsplit("-", 1)[0],
+                )
+                if os.path.isdir(venv_path):
+                    executable = os.path.join(venv_path, "bin", "python")
+# TODO: here only the startup, we need somewhere to lock the process with write lock to prevent venv changing
             pid = os.posix_spawn(
-                sys.executable,
-                [sys.executable, "-c", _CHILD_EXEC_BOOTSTRAP],
+                executable,
+                [executable, "-c", _CHILD_EXEC_BOOTSTRAP],
                 child_env,
                 **spawn_kwargs,
             )
@@ -3192,32 +3207,41 @@ def supervise_task(
 
         reset_secrets_masker()
 
+        # TODO: generate venv from dag_rel_path
+        venv_name = Path(dag_rel_path).name.rsplit("-", 1)[0]
+        venv_lock = f"/run/lock/airflow-dag-{venv_name}.lock"
+
         try:
-            result = coordinator.execute_task(
-                what=ti,
-                dag_rel_path=dag_rel_path,
-                bundle_info=bundle_info,
-                client=client,
-                logger=logger,
-                sentry_integration=sentry_integration,
-                subprocess_logs_to_stdout=subprocess_logs_to_stdout,
-            )
-            end = time.monotonic()
-            log.info(
-                "Workload finished",
-                workload_type="ExecuteTask",
-                workload_id=str(ti.id),
-                exit_code=result.exit_code,
-                duration=end - start,
-                final_state=result.final_state,
-            )
-            return result.exit_code
-        except TaskLaunchError as e:
+            with flocked(venv_lock, create_file=True, blocking=False, shared=True):
+                result = coordinator.execute_task(
+                    what=ti,
+                    dag_rel_path=dag_rel_path,
+                    bundle_info=bundle_info,
+                    client=client,
+                    logger=logger,
+                    sentry_integration=sentry_integration,
+                    subprocess_logs_to_stdout=subprocess_logs_to_stdout,
+                )
+                end = time.monotonic()
+                log.info(
+                    "Workload finished",
+                    workload_type="ExecuteTask",
+                    workload_id=str(ti.id),
+                    exit_code=result.exit_code,
+                    duration=end - start,
+                    final_state=result.final_state,
+                )
+                return result.exit_code
+        except (TaskLaunchError,BlockingIOError) as e:
+            error = e if isinstance(e, TaskLaunchError) else TaskLaunchError(
+                    f"venv lock is already held: {venv_lock}",
+                    retryable=False,
+                )
             return _fail_task_before_runtime(
                 ti=ti,
                 client=client,
                 logger=logger or structlog.get_logger(logger_name="task").bind(),
-                error=e,
+                error=error,
             )
         except httpx2.RequestError as e:
             if logger is not None:
