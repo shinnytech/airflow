@@ -1,0 +1,58 @@
+name: Shinny-build
+
+on: push
+
+jobs:
+  build:
+    runs-on: ubuntu-slim
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Edit version
+      if: startsWith(github.event.ref, 'refs/tags')
+      run: |
+        sed -i "s@1\.4\.1@$(echo ${GITHUB_REF##*/})@" task-sdk/src/airflow/sdk/__init__.py
+        sed -i "s@apache-airflow-task-sdk==1\.4\.1@apache-airflow-task-sdk==$(echo ${GITHUB_REF##*/})@" pyproject.toml
+        sed -i "s@version = \"3\.4\.1\"@version = \"$(echo ${GITHUB_REF##*/})\"@" pyproject.toml
+
+    - name: Edit version
+      if: startsWith(github.event.ref, 'refs/tags') != true
+      run: |
+        sed -i "s@1\.4\.1@1\.4\.1+$(echo ${GITHUB_REF##*/})\.$(echo ${GITHUB_SHA:0:7})@" task-sdk/src/airflow/sdk/__init__.py
+        sed -i "s@apache-airflow-task-sdk==1\.4\.1@apache-airflow-task-sdk==1\.4\.1+$(echo ${GITHUB_REF##*/})\.$(echo ${GITHUB_SHA:0:7})@" pyproject.toml
+        sed -i "s@version = \"3\.4\.1\"@version = \"3\.4\.1+$(echo ${GITHUB_REF##*/})\.$(echo ${GITHUB_SHA:0:7})\"@" pyproject.toml
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.1
+      with:
+        python-version: "3.13"
+        enable-cache: "true"
+        save-cache: "true"
+
+    - name: Build
+      run: |
+        uv build --package apache-airflow-task-sdk
+        uv build
+
+    - name: Setup oss dist path on tag
+      if: startsWith(github.event.ref, 'refs/tags')
+      run: |
+        echo "DEST_DIR=$(echo ${GITHUB_REF##*/})/" >> $GITHUB_ENV
+
+    - name: Setup oss dist path on commit
+      if: startsWith(github.event.ref, 'refs/tags') != true
+      run: |
+        echo "DEST_DIR=$(echo ${GITHUB_REF##*/})/$(echo ${GITHUB_SHA:0:7})/" >> $GITHUB_ENV
+
+    - name: Setup ossutil
+      uses: manyuanrong/setup-ossutil@v2.0
+      with:
+        endpoint: "oss-accelerate.aliyuncs.com"
+        access-key-id: ${{ secrets.OSS_ACCESS_KEY }}
+        access-key-secret: ${{ secrets.OSS_SECRET_KEY }}
+
+    - name: Upload to oss
+      run: ossutil cp -rf dist oss://shinny-cd/apache-airflow/${DEST_DIR}
+
